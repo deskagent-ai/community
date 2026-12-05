@@ -911,6 +911,10 @@ def graph_create_draft(
             "ccRecipients": cc_recipients,
             "isDraft": True
         }
+        if mailbox:
+            # A draft in a shared mailbox has no sender otherwise, and Outlook then sends it
+            # from the signed-in account instead of the shared mailbox.
+            message["from"] = {"emailAddress": {"address": mailbox}}
 
         endpoint = _message_base(mailbox=mailbox)
         result = graph_request(endpoint, method="POST", json_body=message)
@@ -1004,6 +1008,11 @@ def graph_create_reply_draft(
                 "ERROR: Draft-ID konnte nicht ermittelt werden. "
                 "Reply wurde evtl. erstellt - bitte im Drafts-Ordner pruefen."
             )
+
+        if mailbox:
+            # Same as graph_create_draft: send from the shared mailbox, not the signed-in user.
+            graph_request(_message_base(draft_id, mailbox), method="PATCH",
+                          json_body={"from": {"emailAddress": {"address": mailbox}}})
 
         location = f"{mailbox}/Drafts" if mailbox else "Drafts"
         lines = [f"Reply draft created in {location}. ID: {draft_id}"]
