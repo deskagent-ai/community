@@ -271,3 +271,48 @@ def test_incomplete_calendar_view_page_fails_closed(graph, monkeypatch):
 ])
 def test_parse_attendees(raw, expected):
     assert cal._parse_attendees(raw) == expected
+
+
+# --- transport level: the Prefer time-zone header -----------------------------
+# The start comparison relies on calendarView returning local (Europe/Berlin)
+# times, which graph_request requests via the Prefer header. This test patches
+# one level below graph_request (requests.request) to prove the header is sent.
+
+class _FakeHttpResponse:
+    def __init__(self, payload):
+        self._payload = payload
+        self.status_code = 200
+        self.text = json.dumps(payload)
+
+    def raise_for_status(self):
+        return None
+
+    def json(self):
+        return self._payload
+
+
+def test_calendar_view_request_sends_berlin_timezone_preference(monkeypatch):
+    sent = []
+
+    def fake_request(method, url, headers=None, params=None, json=None, timeout=None):
+        sent.append({"method": method, "url": url, "headers": headers or {}})
+        if method == "GET":
+            return _FakeHttpResponse({"value": []})
+        return _FakeHttpResponse({
+            "id": "evt-1", "subject": json["subject"],
+            "start": {"dateTime": json["start"]["dateTime"] + ".0000000"},
+            "end": {"dateTime": json["end"]["dateTime"] + ".0000000"},
+            "attendees": json.get("attendees", []),
+        })
+
+    monkeypatch.setattr(graph_base, "get_access_token", lambda: "synthetic-token")
+    monkeypatch.setattr(graph_base.requests, "request", fake_request)
+    monkeypatch.setattr(cal, "register_link", lambda *a, **k: True)
+    monkeypatch.setattr(cal, "mcp_log", lambda *a, **k: None)
+
+    out = _json(_create())
+
+    views = [s for s in sent if s["url"].endswith("/calendarView")]
+    assert len(views) == 1
+    assert views[0]["headers"].get("Prefer") == 'outlook.timezone="Europe/Berlin"'
+    assert out["status"] == "created"

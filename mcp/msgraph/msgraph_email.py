@@ -410,6 +410,109 @@ def graph_get_attachments(message_id: str, mailbox: str = None) -> str:
         return f"ERROR: {e}"
 
 
+# =============================================================================
+# Attachment file names (plan-2697 P4): confine downloads to the target folder
+# =============================================================================
+
+_WINDOWS_RESERVED_NAMES = (
+    {"CON", "PRN", "AUX", "NUL"}
+    | {f"COM{i}" for i in "123456789\u00b9\u00b2\u00b3"}
+    | {f"LPT{i}" for i in "123456789\u00b9\u00b2\u00b3"}
+)
+# Characters Windows does not allow in file names. ':' would also open an
+# alternate data stream (name:stream), '/' and '\\' are path separators.
+_WINDOWS_INVALID_CHARS = set('<>:"|?*/\\')
+# Bidirectional/invisible formatting characters that disguise a name
+# ("invoice\u202efdp.exe" displays as "invoiceexe.pdf").
+_DISGUISE_CHARS = set(
+    "\u200e\u200f\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069\u061c"
+)
+_MAX_DUPLICATE_SUFFIX = 999
+
+
+def _safe_attachment_name(name) -> str:
+    """Return a safe bare file name for an attachment, or raise ValueError.
+
+    Rejected: empty names, names of only dots/spaces, absolute paths, drive
+    letters (also 'C:x'), '..' path components, control characters, bidi/invisible
+    formatting characters (e.g. U+202E), ':' (alternate data streams), other
+    characters Windows forbids, trailing dots/spaces (Windows strips them silently)
+    and reserved Windows device names (CON, PRN, AUX, NUL, COM1-9, LPT1-9, also
+    with an extension, any case). A harmless relative path such as 'sub/a.pdf'
+    is reduced to its last component ('a.pdf').
+    """
+    from pathlib import PurePosixPath, PureWindowsPath
+
+    if not isinstance(name, str) or not name.strip(" ."):
+        raise ValueError("attachment name is empty or consists only of dots/spaces")
+
+    for ch in name:
+        if ord(ch) < 32 or ord(ch) == 127 or 0x80 <= ord(ch) < 0xA0:
+            raise ValueError("attachment name contains a control character")
+        if ch in _DISGUISE_CHARS:
+            raise ValueError(f"attachment name contains a disguising formatting character (U+{ord(ch):04X})")
+
+    win = PureWindowsPath(name)
+    if win.drive or win.root or PurePosixPath(name).is_absolute():
+        raise ValueError("attachment name is an absolute path or contains a drive letter")
+
+    parts = [p for p in re.split(r"[\\/]", name)]
+    if any(p.strip() == ".." for p in parts):
+        raise ValueError("attachment name contains a '..' path component")
+
+    # Last component under both Windows and POSIX rules
+    safe = PurePosixPath(PureWindowsPath(name).name).name
+
+    if not safe.strip(" ."):
+        raise ValueError("attachment name is empty or consists only of dots/spaces")
+    if ":" in safe:
+        raise ValueError("attachment name contains ':' (alternate data stream)")
+    bad = sorted(set(safe) & _WINDOWS_INVALID_CHARS)
+    if bad:
+        raise ValueError(f"attachment name contains characters not allowed on Windows: {''.join(bad)}")
+    if safe != safe.rstrip(" ."):
+        raise ValueError("attachment name ends with a dot or space")
+    stem = safe.split(".", 1)[0].rstrip(" ").upper()
+    if stem in _WINDOWS_RESERVED_NAMES:
+        raise ValueError(f"attachment name is a reserved Windows device name ({stem})")
+    return safe
+
+
+def _confined_target(save_dir: Path, safe_name: str) -> Path:
+    """Return save_dir/safe_name if it resolves inside save_dir, else raise ValueError."""
+    base = save_dir.resolve()
+    target = (save_dir / safe_name).resolve()
+    if target.parent != base or not target.is_relative_to(base):
+        raise ValueError("attachment target would leave the save folder")
+    return target
+
+
+def _write_attachment_file(save_dir: Path, safe_name: str, content: bytes) -> Path:
+    """Write content to save_dir without overwriting anything.
+
+    An existing file is never replaced: the name gets a numbered suffix
+    ('report (1).pdf', 'report (2).pdf', ...). Exclusive create ('xb') makes this
+    race-free against another writer.
+    """
+    stem, dot, ext = safe_name.rpartition(".")
+    if not dot or not stem:
+        stem, ext = safe_name, ""
+    else:
+        ext = "." + ext
+
+    for i in range(_MAX_DUPLICATE_SUFFIX + 1):
+        candidate = safe_name if i == 0 else f"{stem} ({i}){ext}"
+        target = _confined_target(save_dir, candidate)
+        try:
+            with open(target, "xb") as f:
+                f.write(content)
+            return target
+        except FileExistsError:
+            continue
+    raise FileExistsError(
+        f"{safe_name} and {_MAX_DUPLICATE_SUFFIX} numbered variants already exist in {save_dir}")
+
+
 @mcp.tool()
 @require_auth
 def graph_download_attachment(message_id: str, attachment_id: str, save_path: str = None, mailbox: str = None) -> str:
@@ -420,6 +523,12 @@ def graph_download_attachment(message_id: str, attachment_id: str, save_path: st
         attachment_id: The attachment ID (from graph_get_attachments - use FULL ID!)
         save_path: Directory to save the file (default: current directory)
         mailbox: Optional mailbox (default: signed-in user)
+
+    The file always lands directly in save_path. The attachment name is reduced to
+    a bare file name; absolute names, drive letters, '..', control/bidi characters,
+    ':' (alternate data streams) and reserved Windows names (CON, NUL, COM1, ...)
+    are rejected and nothing is written. An existing file is never overwritten:
+    the new file gets a numbered suffix such as 'report (1).pdf'.
 
     Returns:
         SUCCESS: file path and size if download verified
@@ -436,6 +545,13 @@ def graph_download_attachment(message_id: str, attachment_id: str, save_path: st
 
         name = result.get("name", "attachment")
         content_bytes = result.get("contentBytes", "")
+
+        # Validate the name before anything touches the disk
+        try:
+            safe_name = _safe_attachment_name(name)
+        except ValueError as e:
+            mcp_log(f"[MsGraph] Attachment rejected, nothing written: {e} (name={name!r})")
+            return f"ERROR: Unsafe attachment name {name!r} rejected, nothing written: {e}"
 
         if not content_bytes:
             return "ERROR: No content in attachment (empty response from API)"
@@ -456,12 +572,19 @@ def graph_download_attachment(message_id: str, attachment_id: str, save_path: st
         else:
             save_dir = Path.cwd()
 
-        save_dir.mkdir(parents=True, exist_ok=True)
-        file_path = save_dir / name
+        # Final containment check before creating or writing anything
+        try:
+            _confined_target(save_dir, safe_name)
+        except ValueError as e:
+            return f"ERROR: Unsafe attachment name {name!r} rejected, nothing written: {e}"
 
-        # Write file
-        with open(file_path, "wb") as f:
-            f.write(file_content)
+        save_dir.mkdir(parents=True, exist_ok=True)
+
+        # Write file (confined to save_dir, never overwrites an existing file)
+        try:
+            file_path = _write_attachment_file(save_dir, safe_name, file_content)
+        except ValueError as e:
+            return f"ERROR: Unsafe attachment name {name!r} rejected, nothing written: {e}"
 
         # VERIFY file was actually saved
         if not file_path.exists():
