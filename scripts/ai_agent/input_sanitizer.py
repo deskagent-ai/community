@@ -68,14 +68,44 @@ DANGEROUS_UNICODE = [
     '\u2060',  # Word Joiner
     '\ufeff',  # Zero Width No-Break Space (BOM)
     '\u00ad',  # Soft Hyphen (can hide text)
+    '\u200e',  # Left-to-Right Mark
+    '\u200f',  # Right-to-Left Mark
+    '\u061c',  # Arabic Letter Mark
+    '\u202a',  # Left-to-Right Embedding
+    '\u202b',  # Right-to-Left Embedding
+    '\u2066',  # Left-to-Right Isolate
+    '\u2067',  # Right-to-Left Isolate
+    '\u2068',  # First Strong Isolate
+    '\u2069',  # Pop Directional Isolate
 ]
+
+# Whole ranges (plan-2697 P4): tag characters (invisible ASCII copies used to
+# smuggle instructions), variation selectors (can carry hidden bytes), invisible
+# operators and deprecated format characters.
+_DANGEROUS_UNICODE_RE = re.compile(
+    "["
+    + "".join(re.escape(c) for c in DANGEROUS_UNICODE)
+    + "\u2061-\u2064"           # invisible operators
+    + "\u206a-\u206f"           # deprecated format characters
+    + "\ufe00-\ufe0f"           # variation selectors 1-16
+    + "\U000e0000-\U000e007f"   # tag characters
+    + "\U000e0100-\U000e01ef"   # variation selectors 17-256
+    + "]"
+)
 
 
 def strip_dangerous_unicode(text: str) -> str:
     """Remove dangerous Unicode characters that could hide malicious content."""
-    for char in DANGEROUS_UNICODE:
-        text = text.replace(char, '')
-    return text
+    if not text:
+        return text
+    return _DANGEROUS_UNICODE_RE.sub('', text)
+
+
+def count_dangerous_unicode(text: str) -> int:
+    """Number of characters strip_dangerous_unicode() would remove."""
+    if not text:
+        return 0
+    return len(_DANGEROUS_UNICODE_RE.findall(text))
 
 
 def detect_injection_attempts(text: str) -> list:

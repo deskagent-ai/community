@@ -39,6 +39,7 @@ if mcp_root not in sys.path:
     sys.path.insert(0, mcp_root)
 from _link_utils import make_link_ref, LINK_TYPE_EMAIL
 from _untrusted import untrusted_tool, note_removed
+from _html_visible import visible_text
 from _mcp_api import register_link
 
 # Import shared email utilities
@@ -354,9 +355,12 @@ def graph_get_email(message_id: str, mailbox: str = None) -> str:
         body = msg.get("body", {})
         body_content = body.get("content", "")
 
-        # Convert HTML to readable text
+        # Convert HTML to the text a reader actually sees: hidden content
+        # (display:none, white-on-white, comments, <style>, ...) is dropped and
+        # counted in the untrusted-content frame header.
         if body.get("contentType") == "html":
-            body_content = html_to_text(body_content, mode="full")
+            body_content, hidden_removed = visible_text(body_content)
+            note_removed(hidden_removed)
 
         output = f"""From: {from_str}
 To: {', '.join(to_list)}
