@@ -31,6 +31,7 @@ if str(MCP_DIR) not in sys.path:
 
 from msgraph import base as graph_base  # noqa: E402
 from msgraph import msgraph_email as em  # noqa: E402
+from _untrusted import frame_body  # noqa: E402
 
 
 CONTENT = b"synthetic attachment content"
@@ -62,8 +63,9 @@ def graph(monkeypatch):
 
 
 def _download(save_dir):
-    return em.graph_download_attachment(
-        message_id="synthetic-msg", attachment_id="synthetic-att", save_path=str(save_dir))
+    """Run the tool and return the text inside its untrusted-content frame."""
+    return frame_body(em.graph_download_attachment(
+        message_id="synthetic-msg", attachment_id="synthetic-att", save_path=str(save_dir)))
 
 
 def _all_files(root: Path):

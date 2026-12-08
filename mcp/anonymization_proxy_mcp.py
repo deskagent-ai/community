@@ -205,6 +205,14 @@ def sanitize_for_json(text: str) -> str:
 
 # ===== End Input Sanitizer =====
 
+# Tools that frame their own output with a per-call nonce (plan-2697 P4).
+# Their complete frame is passed through unchanged so nothing is framed twice.
+try:
+    from _untrusted import is_self_framed
+except ImportError:  # pragma: no cover - module ships next to this file
+    def is_self_framed(tool_name, result):
+        return False
+
 
 # Fallback list for MCPs that don't declare their own HIGH_RISK_TOOLS
 # Each MCP can define: HIGH_RISK_TOOLS = {"tool1", "tool2"} to override
@@ -877,7 +885,8 @@ def create_wrapped_tool(
                     mcp_log(f"[Proxy] SECURITY: {len(detections)} suspicious patterns in {tool_name}")
 
                 # Wrap external content with clear delimiters
-                if security_config.get("wrap_external_content", True):
+                # (skip tools that already returned their own nonce frame)
+                if security_config.get("wrap_external_content", True) and not is_self_framed(tool_name, result):
                     result = wrap_untrusted_content(
                         result,
                         source_type=module_name,
@@ -1454,7 +1463,7 @@ def _load_from_cache(mcp_filter: str = None) -> int:
                             # Apply prompt injection protection if needed
                             if needs_sanitize and isinstance(result, str):
                                 security_config = config.get("security", {})
-                                if security_config.get("wrap_external_content", True):
+                                if security_config.get("wrap_external_content", True) and not is_self_framed(name, result):
                                     # Extract source name from module
                                     source_name = mod.split(".")[0] if mod else "unknown"
                                     result = wrap_untrusted_content(

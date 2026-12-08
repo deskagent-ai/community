@@ -22,6 +22,7 @@ from msgraph.base import (
     graph_request, get_access_token,
     mcp_log, GRAPH_BASE_URL
 )
+from _untrusted import untrusted_tool
 
 
 # =============================================================================
@@ -436,6 +437,7 @@ def graph_list_categories(mailbox: str = None) -> str:
 
 @mcp.tool()
 @require_auth
+@untrusted_tool("msgraph")
 def graph_get_emails_by_category(category: str, folder: str = "Inbox", mailboxes: str = None, limit: int = 50) -> str:
     """Get emails with a specific category via Microsoft Graph API.
 

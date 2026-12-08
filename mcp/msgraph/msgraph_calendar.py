@@ -24,6 +24,7 @@ from msgraph.base import (
     mcp_log
 )
 from _link_utils import make_link_ref, LINK_TYPE_EVENT
+from _untrusted import untrusted_tool
 from _mcp_api import register_link
 
 
@@ -92,6 +93,7 @@ def _format_event(event: dict) -> dict:
 
 @mcp.tool()
 @require_auth
+@untrusted_tool("msgraph")
 def graph_get_upcoming_events(days: int = 2, mailbox: str = None) -> str:
     """Get upcoming calendar events via Microsoft Graph API.
 

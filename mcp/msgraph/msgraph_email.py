@@ -38,6 +38,7 @@ mcp_root = str(Path(__file__).parent.parent)
 if mcp_root not in sys.path:
     sys.path.insert(0, mcp_root)
 from _link_utils import make_link_ref, LINK_TYPE_EMAIL
+from _untrusted import untrusted_tool, note_removed
 from _mcp_api import register_link
 
 # Import shared email utilities
@@ -153,6 +154,7 @@ def _sanitize_search_query(query: str) -> tuple[str, dict]:
 
 @mcp.tool()
 @require_auth
+@untrusted_tool("msgraph")
 def graph_search_emails(query: str, limit: int = 50, mailbox: str = None,
                         has_attachments: bool = None, date_from: str = None, date_to: str = None) -> str:
     """Search emails using Microsoft Graph API (server-side search).
@@ -256,6 +258,7 @@ def graph_search_emails(query: str, limit: int = 50, mailbox: str = None,
 
 @mcp.tool()
 @require_auth
+@untrusted_tool("msgraph")
 def graph_get_recent_emails(days: int = 7, limit: int = 50, mailbox: str = None, inbox_only: bool = True, exclude_categories: str = None) -> str:
     """Get recent emails from the last N days via Microsoft Graph.
 
@@ -320,6 +323,7 @@ def graph_get_recent_emails(days: int = 7, limit: int = 50, mailbox: str = None,
 
 @mcp.tool()
 @require_auth
+@untrusted_tool("msgraph")
 def graph_get_email(message_id: str, mailbox: str = None) -> str:
     """Get full email content by message ID.
 
@@ -371,6 +375,7 @@ Attachments: {'Yes' if msg.get('hasAttachments') else 'No'}
 
 @mcp.tool()
 @require_auth
+@untrusted_tool("msgraph")
 def graph_get_attachments(message_id: str, mailbox: str = None) -> str:
     """List attachments of an email.
 
@@ -515,6 +520,7 @@ def _write_attachment_file(save_dir: Path, safe_name: str, content: bytes) -> Pa
 
 @mcp.tool()
 @require_auth
+@untrusted_tool("msgraph")
 def graph_download_attachment(message_id: str, attachment_id: str, save_path: str = None, mailbox: str = None) -> str:
     """Download an email attachment.
 
@@ -663,6 +669,7 @@ def _graph_list_folders_internal(mailbox: str = None) -> str:
 
 @mcp.tool()
 @require_auth
+@untrusted_tool("msgraph")
 def graph_get_folder_emails(folder_name: str, limit: int = 50, mailbox: str = None) -> str:
     """Get emails from a specific folder.
 
@@ -1184,6 +1191,7 @@ def graph_mark_read(message_id: str, is_read: bool = True, mailbox: str = None) 
 
 @mcp.tool()
 @require_auth
+@untrusted_tool("msgraph")
 def graph_get_flagged_emails(limit: int = 50, include_completed: bool = False,
                               mailbox: str = None, exclude_folders: list = None) -> str:
     """Get flagged emails via Microsoft Graph API.
