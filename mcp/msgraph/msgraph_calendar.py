@@ -9,6 +9,8 @@ Microsoft Graph MCP - Calendar Module
 Calendar tools for reading events via Graph API.
 """
 
+import json
+import re
 from datetime import datetime, timedelta
 
 try:
@@ -164,6 +166,162 @@ def graph_get_today_events(mailbox: str = None) -> str:
     return graph_get_upcoming_events(days=1, mailbox=mailbox)
 
 
+# =============================================================================
+# Create Event: attendee parsing and duplicate guard (plan-2697 P4)
+# =============================================================================
+
+INVITATION_POLICY = "Events with attendees are always sent as invitations."
+
+# calendarView page size for the duplicate check. A page that is not the last one
+# (an @odata.nextLink without a match) counts as an incomplete check -> fail closed.
+_DUPLICATE_CHECK_PAGE_SIZE = 250
+
+
+def _extract_address(item) -> str:
+    """Return one e-mail address from a string or a Graph-style dict, '' if none."""
+    if isinstance(item, dict):
+        email = item.get("emailAddress")
+        if isinstance(email, dict):
+            item = email.get("address", "")
+        else:
+            item = item.get("address") or item.get("email") or ""
+    if not isinstance(item, str):
+        return ""
+    text = item.strip()
+    # "Display Name <addr@host>" -> addr@host
+    if "<" in text and text.endswith(">"):
+        text = text[text.rfind("<") + 1:-1].strip()
+    return text.strip().strip('"').strip("'").strip()
+
+
+def _parse_attendees(attendees) -> list:
+    """Normalize the attendees argument into a list of unique addresses.
+
+    Accepts a single address, a comma- or semicolon-separated string, a JSON list
+    string (``'["a@x", "b@y"]'``) or an actual list (strings or Graph dicts).
+    Order is kept, duplicates are removed case-insensitively.
+    """
+    if attendees is None:
+        return []
+
+    items = []
+    if isinstance(attendees, (list, tuple)):
+        items = list(attendees)
+    elif isinstance(attendees, str):
+        text = attendees.strip()
+        parsed = None
+        if text.startswith("["):
+            try:
+                parsed = json.loads(text)
+            except ValueError:
+                parsed = None
+        if isinstance(parsed, list):
+            items = parsed
+        else:
+            if text.startswith("[") and text.endswith("]"):
+                text = text[1:-1]
+            items = re.split(r"[,;]", text)
+    else:
+        items = [attendees]
+
+    result = []
+    seen = set()
+    for item in items:
+        address = _extract_address(item)
+        if address and address.lower() not in seen:
+            seen.add(address.lower())
+            result.append(address)
+    return result
+
+
+def _normalize_subject(subject) -> str:
+    """Trim, collapse whitespace, compare case-insensitively."""
+    return " ".join(str(subject or "").split()).casefold()
+
+
+def _normalize_start(value) -> str:
+    """Normalize a Graph/ISO local date-time to 'YYYY-MM-DDTHH:MM:SS'.
+
+    Graph returns '2026-01-01T10:00:00.0000000'; callers pass '2026-01-01T10:00:00'
+    or '2026-01-01T10:00'. Fractional seconds and a trailing 'Z' are dropped.
+    """
+    text = str(value or "").strip()
+    if "." in text:
+        text = text.split(".", 1)[0]
+    if text.endswith("Z"):
+        text = text[:-1]
+    try:
+        return datetime.fromisoformat(text).replace(tzinfo=None).isoformat(timespec="seconds")
+    except ValueError:
+        return text
+
+
+def _event_attendee_set(event: dict) -> set:
+    return {
+        a.lower()
+        for a in (_extract_address(x) for x in (event.get("attendees") or []))
+        if a
+    }
+
+
+def _find_duplicate_event(mailbox, subject, start_datetime, end_datetime, attendee_addresses):
+    """Look for an existing event with the same subject, start and attendee set.
+
+    Queries calendarView of the same mailbox/calendar the POST goes to, over a window
+    of one day around the event (covers any time-zone interpretation of the window).
+
+    Returns the matching Graph event dict or None.
+    Raises RuntimeError when the check cannot be completed (caller fails closed).
+    """
+    start_norm = _normalize_start(start_datetime)
+    try:
+        start_dt = datetime.fromisoformat(start_norm)
+    except ValueError:
+        raise RuntimeError(f"start_datetime is not a valid ISO date-time: {start_datetime!r}")
+    try:
+        end_dt = datetime.fromisoformat(_normalize_start(end_datetime))
+    except ValueError:
+        end_dt = start_dt
+    window_start = start_dt - timedelta(days=1)
+    window_end = max(start_dt, end_dt) + timedelta(days=1)
+
+    endpoint = f"/users/{mailbox}/calendarView" if mailbox else "/me/calendarView"
+    params = {
+        "startDateTime": window_start.isoformat(timespec="seconds"),
+        "endDateTime": window_end.isoformat(timespec="seconds"),
+        "$select": "id,subject,start,end,attendees,isCancelled,location,isAllDay,"
+                   "isOnlineMeeting,onlineMeeting,organizer,responseStatus,webLink",
+        "$top": _DUPLICATE_CHECK_PAGE_SIZE,
+    }
+
+    response = graph_request(endpoint, params=params)
+    if not isinstance(response, dict):
+        raise RuntimeError("unexpected calendarView response")
+    if "error" in response:
+        error = response["error"]
+        message = error.get("message", "Unknown error") if isinstance(error, dict) else str(error)
+        raise RuntimeError(message)
+
+    wanted_subject = _normalize_subject(subject)
+    wanted_attendees = {a.lower() for a in attendee_addresses}
+    for event in response.get("value", []) or []:
+        if event.get("isCancelled"):
+            continue
+        if _normalize_subject(event.get("subject")) != wanted_subject:
+            continue
+        if _normalize_start((event.get("start") or {}).get("dateTime")) != start_norm:
+            continue
+        if _event_attendee_set(event) != wanted_attendees:
+            continue
+        return event
+
+    if response.get("@odata.nextLink"):
+        raise RuntimeError(
+            f"calendarView returned more than {_DUPLICATE_CHECK_PAGE_SIZE} events in the "
+            "window; the duplicate check is incomplete")
+    return None
+
+
 @mcp.tool()
 @require_auth
 def graph_create_calendar_event(
@@ -174,28 +332,37 @@ def graph_create_calendar_event(
     body: str = "",
     location: str = "",
     is_online_meeting: bool = True,
-    send_invites: bool = True,
+    send_invites: bool | None = None,
     mailbox: str = None
 ) -> str:
     """Create a calendar event (with optional Teams meeting) via Microsoft Graph API.
+
+    Events with attendees are always sent as invitations: Microsoft Graph sends the
+    invitation as soon as the event is created. There is no draft mode.
+
+    Duplicate guard: before creating, the tool reads the calendar of the same mailbox
+    around the start time. If an event with the same subject (whitespace- and
+    case-insensitive), the same start and the same attendee set already exists, nothing
+    is created and no invitation is sent; the existing event is returned with
+    status "already_exists". If that check fails, nothing is created (fail closed).
 
     Args:
         subject: Event subject/title
         start_datetime: Start time in ISO format (YYYY-MM-DDTHH:MM:SS), local timezone
         end_datetime: End time in ISO format (YYYY-MM-DDTHH:MM:SS), local timezone
-        attendees: Comma-separated email addresses of attendees
+        attendees: Attendee e-mail addresses: one address, comma- or semicolon-separated
+                   addresses, or a JSON list string. Every attendee receives an invitation.
         body: Event description/agenda (plain text)
         location: Physical location (ignored for online meetings)
         is_online_meeting: Create as Teams meeting with join link (default: True)
-        send_invites: Send meeting invitations to attendees (default: True).
-                      Set to False to create draft - review in Outlook before sending.
+        send_invites: NO EFFECT - accepted only for compatibility with older callers.
+                      Events with attendees are always sent as invitations.
         mailbox: Optional mailbox to create event in (default: signed-in user)
 
     Returns:
-        JSON with created event details including Teams link if online meeting
+        JSON with the event details (Teams link if online meeting), the recipients the
+        invitations went to, or the existing event with status "already_exists".
     """
-    import json
-
     try:
         # Build endpoint
         if mailbox:
@@ -203,16 +370,40 @@ def graph_create_calendar_event(
         else:
             endpoint = "/me/events"
 
-        # Parse attendees
-        attendee_list = []
-        if attendees:
-            for email in attendees.split(","):
-                email = email.strip()
-                if email:
-                    attendee_list.append({
-                        "emailAddress": {"address": email},
-                        "type": "required"
-                    })
+        # Parse attendees (string, comma/semicolon list or JSON list string)
+        attendee_addresses = _parse_attendees(attendees)
+        attendee_list = [
+            {"emailAddress": {"address": address}, "type": "required"}
+            for address in attendee_addresses
+        ]
+
+        # Duplicate guard: fail closed if the check cannot be completed
+        try:
+            existing = _find_duplicate_event(
+                mailbox, subject, start_datetime, end_datetime, attendee_addresses)
+        except Exception as e:
+            mcp_log(f"[MsGraph] Duplicate check failed, event not created: {e}")
+            return (f"ERROR: Duplicate check failed (calendarView query: {e}). "
+                    "The event was NOT created and no invitations were sent.")
+
+        if existing is not None:
+            result = _format_event(existing)
+            existing_recipients = sorted(_event_attendee_set(existing))
+            mcp_log(f"[MsGraph] Calendar event already exists, not created again: {subject}")
+            output = {
+                "success": True,
+                "status": "already_exists",
+                "message": ("Event already exists (same subject, start and attendees) - "
+                            "no new event created, no new invitations sent. "
+                            "Termin existiert bereits."),
+                "event": result,
+                "attendees": existing_recipients,
+                "invites_sent": False,
+                "invitation_policy": INVITATION_POLICY,
+            }
+            if result.get("online_url"):
+                output["teams_link"] = result["online_url"]
+            return json.dumps(output, ensure_ascii=False, indent=2)
 
         # Build event body
         event_data = {
@@ -244,7 +435,8 @@ def graph_create_calendar_event(
         if is_online_meeting:
             event_data["onlineMeetingProvider"] = "teamsForBusiness"
 
-        mcp_log(f"[MsGraph] Creating calendar event: {subject}")
+        mcp_log(f"[MsGraph] Creating calendar event: {subject} "
+                f"(invitations to: {', '.join(attendee_addresses) or 'none'})")
 
         response = graph_request(endpoint, method="POST", json_body=event_data)
 
@@ -255,24 +447,31 @@ def graph_create_calendar_event(
         # Format response
         result = _format_event(response)
 
-        # Add success message
-        if send_invites:
-            base_msg = "Termin erfolgreich erstellt"
-            teams_msg = "Teams Meeting erfolgreich erstellt"
+        if attendee_addresses:
+            tail = (f"{INVITATION_POLICY} Invitations were sent to: "
+                    f"{', '.join(attendee_addresses)}.")
         else:
-            base_msg = "Termin als Entwurf erstellt - bitte in Outlook prüfen und manuell senden"
-            teams_msg = "Teams Meeting als Entwurf erstellt - bitte in Outlook prüfen und manuell senden"
+            tail = "No attendees - no invitations sent."
+        prefix = ("Teams meeting created."
+                  if is_online_meeting and result.get("online_url") else "Event created.")
+        message = f"{prefix} {tail}"
 
         output = {
             "success": True,
-            "message": base_msg,
+            "status": "created",
+            "message": message,
             "event": result,
-            "invites_sent": send_invites
+            "invites_sent": bool(attendee_addresses),
+            "invitations_sent_to": attendee_addresses,
+            "invitation_policy": INVITATION_POLICY,
         }
+
+        if send_invites is False and attendee_addresses:
+            output["warning"] = ("send_invites=False has no effect: "
+                                 "the invitations were sent anyway.")
 
         if is_online_meeting and result.get("online_url"):
             output["teams_link"] = result["online_url"]
-            output["message"] = teams_msg
 
         return json.dumps(output, ensure_ascii=False, indent=2)
 

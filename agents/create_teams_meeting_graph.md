@@ -199,7 +199,8 @@ CONFIRMATION_NEEDED: {
 - `attendees`: Teilnehmer E-Mail-Adressen (vom User bestätigt/angepasst)
 - `body`: Einladungstext (vom User bestätigt/angepasst)
 - `is_online_meeting`: `true` für Teams-Link
-- `send_invites`: `true` ← Einladungen direkt senden
+
+Termine mit Teilnehmern werden immer als Einladung versendet (es gibt keinen Entwurfsmodus; `send_invites` hat keine Wirkung und wird nicht mehr übergeben). Existiert schon ein Termin mit gleichem Betreff, Beginn und Teilnehmern, legt das Tool keinen zweiten an und meldet `already_exists`.
 
 **WICHTIG:** Die Zeiten müssen in der lokalen Zeitzone (Deutschland) angegeben werden.
 
