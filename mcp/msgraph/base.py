@@ -63,6 +63,7 @@ READ_ONLY_TOOLS = {
     # Email reading
     "graph_search_emails",
     "graph_get_email",
+    "graph_get_email_headers",
     "graph_get_recent_emails",
     "graph_get_folder_emails",
     "graph_get_flagged_emails",

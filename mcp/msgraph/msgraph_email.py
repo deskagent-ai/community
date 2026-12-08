@@ -11,6 +11,7 @@ Email search, read, and management tools.
 
 import base64
 import html as _html
+import json
 import re
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -375,6 +376,122 @@ Attachments: {'Yes' if msg.get('hasAttachments') else 'No'}
 
     except Exception as e:
         return f"ERROR: {e}"
+
+
+# Strict address pattern for graph_get_email_headers (plan-2697 P4). Graph passes
+# these fields through from the sender, so anything that is not a plain
+# local@domain (spaces, control characters, <>, ',', ';', quotes, display names,
+# several addresses in one field) is dropped, never passed on.
+_HEADER_ADDRESS_RE = re.compile(
+    r"[a-z0-9!#$%&*+/=?^_`{|}~-]+(?:\.[a-z0-9!#$%&*+/=?^_`{|}~-]+)*"
+    r"@[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+"
+)
+_HEADER_ADDRESS_MAX = 254
+_HEADER_LOCAL_MAX = 64
+
+
+def _clean_header_address(value):
+    """Return the lower-cased address if it is a strict local@domain, else None."""
+    if not isinstance(value, str):
+        return None
+    address = value.strip().lower()
+    if not address or len(address) > _HEADER_ADDRESS_MAX:
+        return None
+    if _HEADER_ADDRESS_RE.fullmatch(address) is None:
+        return None
+    if len(address.split("@", 1)[0]) > _HEADER_LOCAL_MAX:
+        return None
+    return address
+
+
+def _header_address_of(entry):
+    """emailAddress.address of a Graph recipient entry (None if absent)."""
+    if not isinstance(entry, dict):
+        return None
+    email = entry.get("emailAddress")
+    if not isinstance(email, dict):
+        return None
+    return email.get("address")
+
+
+def _extract_header_addresses(msg: dict) -> dict:
+    """Build {"from", "to", "cc", "dropped"} from a Graph message.
+
+    Only emailAddress.address is read - never display names, subject or body.
+    """
+    dropped = 0
+
+    sender = None
+    raw_from = _header_address_of(msg.get("from"))
+    if raw_from not in (None, ""):
+        sender = _clean_header_address(raw_from)
+        if sender is None:
+            dropped += 1
+
+    def recipients(field):
+        nonlocal dropped
+        result = []
+        entries = msg.get(field) or []
+        if not isinstance(entries, list):
+            dropped += 1
+            return result
+        for entry in entries:
+            address = _clean_header_address(_header_address_of(entry))
+            if address is None:
+                dropped += 1
+            elif address not in result:
+                result.append(address)
+        return result
+
+    return {
+        "from": sender,
+        "to": recipients("toRecipients"),
+        "cc": recipients("ccRecipients"),
+        "dropped": dropped,
+    }
+
+
+@mcp.tool()
+@require_auth
+def graph_get_email_headers(message_id: str, mailbox: str = None) -> str:
+    """Get the sender and recipient addresses of an email as structured JSON.
+
+    Read-only. Returns only the addresses from the structured header fields
+    (from, toRecipients, ccRecipients) - no subject, no body, no display names.
+    Every address is stripped, lower-cased, de-duplicated per list and checked
+    strictly (plain local@domain, max. 254 characters); anything else is dropped
+    and counted in "dropped".
+
+    This result is intentionally NOT framed as untrusted content and NOT
+    anonymized by the proxy, so guard collectors can read the real addresses.
+
+    Args:
+        message_id: The email message ID (from search results)
+        mailbox: Optional mailbox (default: signed-in user)
+
+    Returns:
+        JSON: {"from": "a@x.y" | null, "to": [...], "cc": [...], "dropped": N}
+        or {"error": "..."}
+    """
+    try:
+        if mailbox:
+            endpoint = f"/users/{mailbox}/messages/{message_id}"
+        else:
+            endpoint = f"/me/messages/{message_id}"
+
+        params = {"$select": "from,toRecipients,ccRecipients"}
+        msg = graph_request(endpoint, params=params)
+        if not isinstance(msg, dict):
+            return json.dumps({"error": "unexpected Graph response"})
+        if "error" in msg:
+            error = msg["error"]
+            message = error.get("message", "Unknown error") if isinstance(error, dict) else str(error)
+            return json.dumps({"error": message})
+
+        return json.dumps(_extract_header_addresses(msg))
+
+    except Exception as e:
+        return json.dumps({"error": f"{type(e).__name__}: {e}"})
 
 
 @mcp.tool()

@@ -213,6 +213,15 @@ except ImportError:  # pragma: no cover - module ships next to this file
     def is_self_framed(tool_name, result):
         return False
 
+# Tools whose result must reach the client exactly as returned: neither wrapped
+# as untrusted content nor anonymized (plan-2697 P4). Exact names only - never a
+# pattern. graph_get_email_headers returns strictly validated addresses as JSON
+# for the guard's address collector; anonymized placeholders would make that
+# list useless. Add a tool here only if its output contains no free text.
+RAW_PASSTHROUGH_TOOLS = frozenset({
+    "graph_get_email_headers",
+})
+
 
 # Fallback list for MCPs that don't declare their own HIGH_RISK_TOOLS
 # Each MCP can define: HIGH_RISK_TOOLS = {"tool1", "tool2"} to override
@@ -823,6 +832,11 @@ def create_wrapped_tool(
     """
     sig = inspect.signature(func)
     tool_name = func.__name__
+
+    # Structured header tools go to the client raw (no wrapper, no anonymization)
+    if tool_name in RAW_PASSTHROUGH_TOOLS:
+        anonymize_output = False
+        sanitize_output = False
 
     @wraps(func)
     def wrapper(**kwargs):
@@ -1459,6 +1473,10 @@ def _load_from_cache(mcp_filter: str = None) -> int:
 
                         if func and callable(func):
                             result = await func(**kwargs) if asyncio.iscoroutinefunction(func) else func(**kwargs)
+
+                            # Structured header tools go to the client raw
+                            if name in RAW_PASSTHROUGH_TOOLS:
+                                return result
 
                             # Apply prompt injection protection if needed
                             if needs_sanitize and isinstance(result, str):
