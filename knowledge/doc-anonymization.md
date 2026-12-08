@@ -115,6 +115,14 @@ be passed through to the OS).
 
 Both lists are consumed by `mcp/anonymization_proxy_mcp.py` at proxy startup.
 
+### Built-in raw passthrough (not configurable)
+
+`RAW_PASSTHROUGH_TOOLS` in `mcp/anonymization_proxy_mcp.py` is a fixed list of exact
+tool names whose result reaches the client unchanged: neither anonymized nor wrapped as
+untrusted content. It currently holds only `graph_get_email_headers`, which returns
+strictly validated sender/recipient addresses as JSON (no subject, body or display
+names) for guard address collectors. With anonymization enabled, the LLM sees the header addresses in clear text for graph_get_email_headers (plan-2697, D16).
+
 ## Whitelist
 
 The whitelist prevents false positives where product names, company names, or technical terms get incorrectly anonymized.

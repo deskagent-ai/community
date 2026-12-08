@@ -101,7 +101,7 @@ catalog of MCP tools available through the hub.
 - **Hot-reloadable** Markdown agents and skills.
 - **Local knowledge base** loaded into agents on demand.
 - **Scheduler and email watchers** for unattended workflows.
-- **Optional PII anonymization** via Microsoft Presidio (`pip install deskagent[anonymizer]`) — sensitive data is redacted before it reaches the LLM and re-inserted in the response.
+- **Optional PII anonymization** via Microsoft Presidio (`pip install deskagent[anonymizer]`) — sensitive data is redacted before it reaches the LLM and re-inserted in the response. With anonymization enabled, the LLM sees the header addresses in clear text for graph_get_email_headers (plan-2697, D16).
 - **Plugin system** with a documented API and a Plugin Exception in the license so proprietary plugins are explicitly allowed.
 - **Streamdeck integration** out of the box.
 
